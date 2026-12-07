@@ -1,5 +1,8 @@
-# Teste temporário (fork only, nunca vai para o upstream): builda Dockerfile.dev
-# sem publicar nada e faz um smoke test da imagem.
+# Teste temporário (fork only, nunca vai para o upstream).
+# 1) valida o login no Docker Hub antes de qualquer build (falha = para tudo);
+# 2) builda o Dockerfile.dev ANTIGO (main) e o NOVO, compara tamanhos;
+# 3) smoke test da imagem nova e publica em maibergs/postiz-app (tags
+#    optimized e optimized-<sha>, nunca latest).
 name: docker-build-test
 on:
   push:
@@ -7,8 +10,21 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME }}/postiz-app
+  BASE_SHA: 267721092
 jobs:
+  login-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - run: echo "Login no Docker Hub ok" >> "$GITHUB_STEP_SUMMARY"
+
   build:
+    needs: login-check
     strategy:
       fail-fast: false
       matrix:
@@ -20,8 +36,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: docker/setup-buildx-action@v3
-      - name: Build (sem push)
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build NOVO (load)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -29,19 +52,93 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           build-args: NEXT_PUBLIC_VERSION=ci-test
           load: true
-          tags: postiz-test:${{ matrix.arch }}
+          tags: postiz-new:${{ matrix.arch }}
           cache-from: type=gha,scope=test-${{ matrix.arch }}
           cache-to: type=gha,scope=test-${{ matrix.arch }},mode=max,ignore-error=true
-      - name: Tamanho
-        run: docker image ls postiz-test:${{ matrix.arch }} && docker history --no-trunc=false postiz-test:${{ matrix.arch }} | head -30
-      - name: Smoke test
+
+      - name: Dockerfile ANTIGO (main)
+        run: git show "$BASE_SHA":Dockerfile.dev > Dockerfile.old
+
+      - name: Build ANTIGO (load)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.old
+          platforms: linux/${{ matrix.arch }}
+          build-args: NEXT_PUBLIC_VERSION=ci-test
+          load: true
+          tags: postiz-old:${{ matrix.arch }}
+
+      - name: Comparar tamanhos
         run: |
-          docker run --rm postiz-test:${{ matrix.arch }} sh -c '
+          {
+            echo "## Tamanhos ${{ matrix.arch }}"
+            echo '```'
+            docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep '^postiz-'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          for n in old new; do
+            c=$(docker save postiz-$n:${{ matrix.arch }} | gzip -1 | wc -c)
+            echo "postiz-$n compactado (gzip -1 do docker save): $((c/1024/1024)) MB" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          for n in old new; do
+            echo "--- $n: maiores pastas ---" | tee -a "$GITHUB_STEP_SUMMARY"
+            docker run --rm postiz-$n:${{ matrix.arch }} sh -c 'du -xm -d2 /app /usr /root /var 2>/dev/null | sort -rn | head -22' | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "--- $n: camadas ---" | tee -a "$GITHUB_STEP_SUMMARY"
+            docker history --format '{{.Size}}\t{{.CreatedBy}}' --no-trunc=false postiz-$n:${{ matrix.arch }} | head -15 | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test (imagem nova)
+        run: |
+          docker run --rm postiz-new:${{ matrix.arch }} sh -c '
             set -e
             node -v; pnpm -v; pm2 -v; nginx -t
             test -d apps/frontend/.next && test -d apps/backend/dist && test -d apps/orchestrator/dist
             test ! -d apps/frontend/.next/cache
-            ls apps/backend/dist | head -3
             echo "NEXT_PUBLIC_VERSION=$NEXT_PUBLIC_VERSION"
             node -e "require(\"jsdom\"); require(\"@prisma/client\"); console.log(\"deps ok\")"
           '
+
+      - name: Publicar por digest (imagem nova)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.dev
+          platforms: linux/${{ matrix.arch }}
+          build-args: NEXT_PUBLIC_VERSION=optimized-${{ github.sha }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=test-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - run: |
+          mkdir -p /tmp/digests
+          d="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${d#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Manifest multi-arch
+        run: |
+          set -euo pipefail
+          srcs=(); for d in /tmp/digests/*; do srcs+=("$IMAGE@sha256:$(basename "$d")"); done
+          docker buildx imagetools create -t "$IMAGE:optimized" -t "$IMAGE:optimized-${GITHUB_SHA::7}" "${srcs[@]}"
+          docker buildx imagetools inspect "$IMAGE:optimized" | tee -a "$GITHUB_STEP_SUMMARY"
