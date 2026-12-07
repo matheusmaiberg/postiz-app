@@ -60,6 +60,8 @@ jobs:
             docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' postiz-new
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p /tmp/sizes
+          docker image ls --format '{{.Size}}' postiz-new:${{ matrix.arch }} > /tmp/sizes/${{ matrix.arch }}
 
       - name: Smoke test (imagem nova)
         run: |
@@ -94,15 +96,26 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: /tmp/digests/*
           retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: size-${{ matrix.arch }}
+          path: /tmp/sizes/${{ matrix.arch }}
+          retention-days: 1
 
   publish:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: digest-*
           path: /tmp/digests
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: size-*
+          path: /tmp/sizes
           merge-multiple: true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -115,3 +128,29 @@ jobs:
           srcs=(); for d in /tmp/digests/*; do srcs+=("$IMAGE@sha256:$(basename "$d")"); done
           docker buildx imagetools create -t "$IMAGE:optimized" -t "$IMAGE:optimized-${GITHUB_SHA::7}" -t "$IMAGE:latest" "${srcs[@]}"
           docker buildx imagetools inspect "$IMAGE:optimized" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Atualiza a descrição do repositório no Docker Hub a partir do template.
+      # Não derruba o publish se falhar (a edição da descrição exige token com
+      # permissão de escrita nos metadados do repositório).
+      - name: Atualizar descrição no Docker Hub
+        continue-on-error: true
+        env:
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # digest por arquitetura: o publish por digest guarda um arquivo por arch,
+          # então descobrimos qual é qual pelo manifest multi-arch já criado.
+          idx=$(docker buildx imagetools inspect "$IMAGE:optimized" --raw)
+          dig() { echo "$idx" | jq -r --arg a "$1" '.manifests[] | select(.platform.architecture==$a) | .digest' | head -n1; }
+          mb() { docker buildx imagetools inspect "$IMAGE@$1" --raw | jq '[.config.size, (.layers[].size)] | add / 1048576 | floor'; }
+          da=$(dig amd64); dr=$(dig arm64)
+          ca=$(mb "$da"); cr=$(mb "$dr")
+          ua=$(cat /tmp/sizes/amd64); ur=$(cat /tmp/sizes/arm64)
+          upstream=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/gitroomhq/postiz-app.git 'v*' | awk -F/ '{print $3}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+          sed             -e "s|{{SIZE_AMD64_UNC}}|$ua|g" -e "s|{{SIZE_ARM64_UNC}}|$ur|g"             -e "s|{{SIZE_AMD64_COMP}}|$ca MB|g" -e "s|{{SIZE_ARM64_COMP}}|$cr MB|g"             -e "s|{{DATE}}|$(date -u '+%Y-%m-%d %H:%M')|g"             -e "s|{{UPSTREAM_TAG}}|$upstream|g"             -e "s|{{FORK_SHA}}|$GITHUB_SHA|g" -e "s|{{FORK_SHA_SHORT}}|${GITHUB_SHA::7}|g"             -e "s|{{DIGEST_AMD64}}|$da|g" -e "s|{{DIGEST_ARM64}}|$dr|g"             .github/dockerhub/README.template.md > /tmp/README.md
+          if grep -q '{{' /tmp/README.md; then echo "placeholder sem valor" >&2; exit 1; fi
+          short="Unofficial slimmed Postiz image: multi-stage build, ~30% smaller, same runtime. Not affiliated."
+          jwt=$(curl -fsS -H 'Content-Type: application/json'                 -d "$(jq -n --arg u "$HUB_USER" --arg p "$HUB_TOKEN" '{username:$u,password:$p}')"                 https://hub.docker.com/v2/users/login | jq -r .token)
+          curl -fsS -X PATCH -H "Authorization: JWT $jwt" -H 'Content-Type: application/json'             -d "$(jq -n --rawfile d /tmp/README.md --arg s "$short" '{full_description:$d, description:$s}')"             "https://hub.docker.com/v2/repositories/$HUB_USER/postiz-app/" > /dev/null
+          echo "Descrição do Docker Hub atualizada" >> "$GITHUB_STEP_SUMMARY"
