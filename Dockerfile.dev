@@ -73,7 +73,9 @@ COPY apps/frontend/scripts apps/frontend/scripts
 # Cache mounts keep the pnpm store and metadata cache out of the image layer
 # (~300 MB). They live on another filesystem, so pnpm copies instead of
 # hardlinking, and node_modules stays self-contained.
-RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \n    --mount=type=cache,id=pnpm-cache,target=/root/.cache/pnpm \n    pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
+    --mount=type=cache,id=pnpm-cache,target=/root/.cache/pnpm \
+    pnpm install --frozen-lockfile
 
 # ---------------------------------------------------------------------------
 FROM deps AS builder
