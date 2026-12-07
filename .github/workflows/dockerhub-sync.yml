@@ -1,0 +1,227 @@
+# Fork only (never goes to the upstream PR).
+# Builds the newest upstream release tag of gitroomhq/postiz-app with the
+# optimized Dockerfile.dev/.dockerignore from THIS branch, runs a smoke test and
+# publishes maibergs/postiz-app:<vX.Y.Z> and :latest (multi-arch), then
+# regenerates the Docker Hub description from .github/dockerhub/README.template.md.
+# Skips everything when <vX.Y.Z> already exists on Docker Hub.
+name: dockerhub-sync
+
+on:
+  push:
+    branches: [ci/docker-build-test]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag (empty = newest)'
+        required: false
+      force:
+        description: 'Rebuild even if the tag already exists on Docker Hub'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockerhub-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: gitroomhq/postiz-app
+  IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME }}/postiz-app
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      latest: ${{ steps.v.outputs.latest }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      # Login first: a bad credential stops the whole flow here.
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: v
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          newest=$(git ls-remote --tags --refs --sort=-v:refname "https://github.com/$UPSTREAM.git" 'v*' \
+                   | awk -F/ '{print $3}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+          tag="${INPUT_TAG:-$newest}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $tag" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "latest=$([ "$tag" = "$newest" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ "${FORCE:-false}" != "true" ] && docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
+            echo "$IMAGE:$tag already published, nothing to do" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $tag (newest upstream: $newest)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout upstream at the tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.detect.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - name: Checkout this branch (optimized Dockerfile)
+        uses: actions/checkout@v4
+        with:
+          path: self
+          persist-credentials: false
+
+      - name: Apply the optimized Dockerfile
+        run: |
+          cp self/Dockerfile.dev src/Dockerfile.dev
+          cp self/.dockerignore src/.dockerignore
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build (load, for the smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          file: src/Dockerfile.dev
+          platforms: linux/${{ matrix.arch }}
+          build-args: NEXT_PUBLIC_VERSION=${{ needs.detect.outputs.tag }}
+          load: true
+          tags: postiz-new:${{ matrix.arch }}
+          cache-from: type=gha,scope=postiz-${{ matrix.arch }}
+          cache-to: type=gha,scope=postiz-${{ matrix.arch }},mode=max,ignore-error=true
+
+      - name: Image size
+        run: |
+          mkdir -p /tmp/sizes
+          docker image ls --format '{{.Size}}' postiz-new:${{ matrix.arch }} > /tmp/sizes/${{ matrix.arch }}
+          echo "${{ matrix.arch }}: $(cat /tmp/sizes/${{ matrix.arch }})" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test
+        run: |
+          docker run --rm postiz-new:${{ matrix.arch }} sh -c '
+            set -e
+            node -v; pnpm -v; pm2 -v; nginx -t
+            test -d apps/frontend/.next && test -d apps/backend/dist && test -d apps/orchestrator/dist
+            test ! -d apps/frontend/.next/cache
+            echo "NEXT_PUBLIC_VERSION=$NEXT_PUBLIC_VERSION"
+            node -e "require(\"jsdom\"); require(\"@prisma/client\"); console.log(\"deps ok\")"
+          '
+
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          file: src/Dockerfile.dev
+          platforms: linux/${{ matrix.arch }}
+          build-args: NEXT_PUBLIC_VERSION=${{ needs.detect.outputs.tag }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=postiz-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - run: |
+          mkdir -p /tmp/digests
+          d="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${d#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: size-${{ matrix.arch }}
+          path: /tmp/sizes/${{ matrix.arch }}
+          retention-days: 1
+
+  publish:
+    needs: [detect, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: size-*
+          path: /tmp/sizes
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Multi-arch manifest (version tag and latest)
+        env:
+          TAG: ${{ needs.detect.outputs.tag }}
+          IS_LATEST: ${{ needs.detect.outputs.latest }}
+        run: |
+          set -euo pipefail
+          tags=(-t "$IMAGE:$TAG")
+          [ "$IS_LATEST" = "true" ] && tags+=(-t "$IMAGE:latest")
+          srcs=(); for d in /tmp/digests/*; do srcs+=("$IMAGE@sha256:$(basename "$d")"); done
+          docker buildx imagetools create "${tags[@]}" "${srcs[@]}"
+          docker buildx imagetools inspect "$IMAGE:$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Does not fail the publish: editing the repository description needs a
+      # token with metadata write access (Read, Write & Delete).
+      - name: Update the Docker Hub description
+        continue-on-error: true
+        env:
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+          idx=$(docker buildx imagetools inspect "$IMAGE:$TAG" --raw)
+          dig() { echo "$idx" | jq -r --arg a "$1" '.manifests[] | select(.platform.architecture==$a) | .digest' | head -n1; }
+          mb() { docker buildx imagetools inspect "$IMAGE@$1" --raw | jq '[.config.size, (.layers[].size)] | add / 1048576 | floor'; }
+          da=$(dig amd64); dr=$(dig arm64)
+          ca=$(mb "$da"); cr=$(mb "$dr")
+          ua=$(cat /tmp/sizes/amd64); ur=$(cat /tmp/sizes/arm64)
+          sed \
+            -e "s|{{SIZE_AMD64_UNC}}|$ua|g" -e "s|{{SIZE_ARM64_UNC}}|$ur|g" \
+            -e "s|{{SIZE_AMD64_COMP}}|$ca MB|g" -e "s|{{SIZE_ARM64_COMP}}|$cr MB|g" \
+            -e "s|{{DATE}}|$(date -u '+%Y-%m-%d %H:%M')|g" \
+            -e "s|{{VERSION}}|$TAG|g" \
+            -e "s|{{FORK_SHA}}|$GITHUB_SHA|g" -e "s|{{FORK_SHA_SHORT}}|${GITHUB_SHA::7}|g" \
+            -e "s|{{DIGEST_AMD64}}|$da|g" -e "s|{{DIGEST_ARM64}}|$dr|g" \
+            .github/dockerhub/README.template.md > /tmp/README.md
+          if grep -q '{{[A-Z_0-9]*}}' /tmp/README.md; then echo "unresolved placeholder" >&2; exit 1; fi
+          short="Unofficial slimmed Postiz image: multi-stage build, ~30% smaller, same runtime. Not affiliated."
+          jwt=$(curl -fsS -H 'Content-Type: application/json' \
+                -d "$(jq -n --arg u "$HUB_USER" --arg p "$HUB_TOKEN" '{username:$u,password:$p}')" \
+                https://hub.docker.com/v2/users/login | jq -r .token)
+          curl -fsS -X PATCH -H "Authorization: JWT $jwt" -H 'Content-Type: application/json' \
+            -d "$(jq -n --rawfile d /tmp/README.md --arg s "$short" '{full_description:$d, description:$s}')" \
+            "https://hub.docker.com/v2/repositories/$HUB_USER/postiz-app/" > /dev/null
+          echo "Docker Hub description updated" >> "$GITHUB_STEP_SUMMARY"
