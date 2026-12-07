@@ -140,5 +140,5 @@ jobs:
         run: |
           set -euo pipefail
           srcs=(); for d in /tmp/digests/*; do srcs+=("$IMAGE@sha256:$(basename "$d")"); done
-          docker buildx imagetools create -t "$IMAGE:optimized" -t "$IMAGE:optimized-${GITHUB_SHA::7}" "${srcs[@]}"
+          docker buildx imagetools create -t "$IMAGE:optimized" -t "$IMAGE:optimized-${GITHUB_SHA::7}" -t "$IMAGE:latest" "${srcs[@]}"
           docker buildx imagetools inspect "$IMAGE:optimized" | tee -a "$GITHUB_STEP_SUMMARY"
