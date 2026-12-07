@@ -1,8 +1,7 @@
 # Teste temporário (fork only, nunca vai para o upstream).
 # 1) valida o login no Docker Hub antes de qualquer build (falha = para tudo);
-# 2) builda o Dockerfile.dev ANTIGO (main) e o NOVO, compara tamanhos;
-# 3) smoke test da imagem nova e publica em maibergs/postiz-app (tags
-#    optimized e optimized-<sha>, nunca latest).
+# 2) builda o Dockerfile.dev, mostra o tamanho e roda um smoke test;
+# 3) publica em maibergs/postiz-app (tags optimized, optimized-<sha> e latest).
 name: docker-build-test
 on:
   push:
@@ -12,7 +11,6 @@ permissions:
   contents: read
 env:
   IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME }}/postiz-app
-  BASE_SHA: 267721092
 jobs:
   login-check:
     runs-on: ubuntu-latest
@@ -36,15 +34,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build NOVO (load)
+      - name: Build (load)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -56,37 +52,14 @@ jobs:
           cache-from: type=gha,scope=test-${{ matrix.arch }}
           cache-to: type=gha,scope=test-${{ matrix.arch }},mode=max,ignore-error=true
 
-      - name: Dockerfile ANTIGO (main)
-        run: git show "$BASE_SHA":Dockerfile.dev > Dockerfile.old
-
-      - name: Build ANTIGO (load)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.old
-          platforms: linux/${{ matrix.arch }}
-          build-args: NEXT_PUBLIC_VERSION=ci-test
-          load: true
-          tags: postiz-old:${{ matrix.arch }}
-
-      - name: Comparar tamanhos
+      - name: Tamanho da imagem
         run: |
           {
-            echo "## Tamanhos ${{ matrix.arch }}"
+            echo "## Tamanho ${{ matrix.arch }}"
             echo '```'
-            docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep '^postiz-'
+            docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' postiz-new
+            echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          for n in old new; do
-            c=$(docker save postiz-$n:${{ matrix.arch }} | gzip -1 | wc -c)
-            echo "postiz-$n compactado (gzip -1 do docker save): $((c/1024/1024)) MB" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-          for n in old new; do
-            echo "--- $n: maiores pastas ---" | tee -a "$GITHUB_STEP_SUMMARY"
-            docker run --rm postiz-$n:${{ matrix.arch }} sh -c 'du -xm -d2 /app /usr /root /var 2>/dev/null | sort -rn | head -22' | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "--- $n: camadas ---" | tee -a "$GITHUB_STEP_SUMMARY"
-            docker history --format '{{.Size}}\t{{.CreatedBy}}' --no-trunc=false postiz-$n:${{ matrix.arch }} | head -15 | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke test (imagem nova)
         run: |
