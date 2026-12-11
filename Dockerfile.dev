@@ -1,28 +1,114 @@
-FROM node:22.23.4-bookworm-slim
-ARG NEXT_PUBLIC_VERSION
-ENV NEXT_PUBLIC_VERSION=$NEXT_PUBLIC_VERSION
+# syntax=docker/dockerfile:1
+#
+# Postiz all-in-one image: nginx (:5000) + backend (:3000) + frontend (:4200)
+# + orchestrator, started by pm2. Published by
+# .github/workflows/build-containers.yml as ghcr.io/gitroomhq/postiz-app.
+#
+# Stages
+#   base    - OS packages needed at runtime (nginx) and global tools (pnpm, pm2)
+#   deps    - `pnpm install`, cached for as long as the lockfile/manifests don't change
+#   builder - `pnpm run build` (frontend, backend, orchestrator)
+#   dist    - the published image: deps + source + build output, without the
+#             Next.js build cache. It is the last stage, so a plain
+#             `docker build` produces it (and `--target dist` still works).
+#
+# The runtime contract is unchanged: WORKDIR /app, user root (nginx workers run
+# as `www`), entrypoint inherited from the node image, CMD `nginx && pnpm run pm2`,
+# port 5000, volumes /uploads and /config.
+#
+# Build locally (from the repository root):
+#   docker build -f Dockerfile.dev --build-arg NEXT_PUBLIC_VERSION=dev -t postiz-local .
+# Multi-arch (needs buildx; arm64 under QEMU is slow, CI uses native arm runners):
+#   docker buildx build -f Dockerfile.dev --platform linux/amd64,linux/arm64 \
+#     --build-arg NEXT_PUBLIC_VERSION=dev -t <registry>/postiz-app:dev --push .
+
+ARG NODE_IMAGE=node:22.23.4-bookworm-slim
+
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS base
+
+# Same pnpm as "packageManager" in package.json; pm2 pinned to the version the
+# previous single-stage image resolved, so a rebuild is reproducible.
+ARG PNPM_VERSION=10.6.1
+ARG PM2_VERSION=7.1.2
+
+# No compiler toolchain: every native module in the lockfile ships prebuilt
+# binaries for linux amd64/arm64 (bcrypt, sharp, prisma engines...). If you build
+# for an architecture without prebuilds and `pnpm install` fails with node-gyp
+# errors, add `g++ make python3` to the deps stage.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ \
-    make \
-    python3-pip \
     bash \
     nginx \
-&& rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/*
 
 RUN addgroup --system www \
  && adduser --system --ingroup www --home /www --shell /usr/sbin/nologin www \
  && mkdir -p /www \
  && chown -R www:www /www /var/lib/nginx
 
-
-RUN npm --no-update-notifier --no-fund --global install pnpm@10.6.1 pm2
+RUN npm --no-update-notifier --no-fund --global install pnpm@${PNPM_VERSION} pm2@${PM2_VERSION} \
+ && npm cache clean --force
 
 WORKDIR /app
 
-COPY . /app
+# ---------------------------------------------------------------------------
+FROM base AS deps
+
+# Only what `pnpm install` (and its postinstall hooks) reads, so this layer is
+# reused while dependencies don't change. When a new workspace package is added
+# under apps/, add its package.json here too: --frozen-lockfile fails loudly
+# otherwise.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY apps/backend/package.json apps/backend/
+COPY apps/commands/package.json apps/commands/
+COPY apps/extension/package.json apps/extension/
+COPY apps/frontend/package.json apps/frontend/
+COPY apps/orchestrator/package.json apps/orchestrator/
+COPY apps/sdk/package.json apps/sdk/
+# root postinstall -> prisma generate
+COPY libraries/nestjs-libraries/src/database/prisma/schema.prisma libraries/nestjs-libraries/src/database/prisma/
+# frontend postinstall -> fetch-gtm / fetch-pixels
+COPY apps/frontend/scripts apps/frontend/scripts
+
+# The store and metadata cache are removed in the same layer. Do not move them
+# to a cache mount: pnpm would then copy instead of hardlinking identical files
+# between packages, and node_modules grows.
+RUN pnpm install --frozen-lockfile \
+ && rm -rf /root/.cache/pnpm /root/.local/share/pnpm
+
+# ---------------------------------------------------------------------------
+FROM deps AS builder
+
+COPY . .
+
+# Declared after the install on purpose: a new version only invalidates the
+# build, not the dependency layer. It is baked into the frontend bundle
+# (isSelfHosted, version label), so it must be set before `pnpm run build`.
+ARG NEXT_PUBLIC_VERSION
+ENV NEXT_PUBLIC_VERSION=$NEXT_PUBLIC_VERSION
+
+RUN NODE_OPTIONS="--max-old-space-size=4096" pnpm run build \
+ && rm -rf apps/frontend/.next/cache \
+ && find apps/backend/dist apps/orchestrator/dist -name '*.tsbuildinfo' -delete
+
+# ---------------------------------------------------------------------------
+FROM deps AS dist
+
+COPY . .
+COPY --from=builder /app/apps/frontend/.next apps/frontend/.next
+COPY --from=builder /app/apps/frontend/public apps/frontend/public
+COPY --from=builder /app/apps/backend/dist apps/backend/dist
+COPY --from=builder /app/apps/orchestrator/dist apps/orchestrator/dist
 COPY var/docker/nginx.conf /etc/nginx/nginx.conf
 
-RUN pnpm install
-RUN NODE_OPTIONS="--max-old-space-size=4096" pnpm run build
+ARG NEXT_PUBLIC_VERSION
+ENV NEXT_PUBLIC_VERSION=$NEXT_PUBLIC_VERSION
+
+LABEL org.opencontainers.image.title="postiz-app" \
+      org.opencontainers.image.source="https://github.com/gitroomhq/postiz-app" \
+      org.opencontainers.image.licenses="AGPL-3.0" \
+      org.opencontainers.image.version="${NEXT_PUBLIC_VERSION}"
+
+EXPOSE 5000
 
 CMD ["sh", "-c", "nginx && pnpm run pm2"]

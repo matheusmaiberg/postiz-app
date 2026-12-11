@@ -9,9 +9,12 @@ dist
 .nx
 /apps/frontend/.next
 /apps/backend/dist
+/apps/orchestrator/dist
 /apps/workers/dist
 /apps/cron/dist
 /apps/commands/dist
+/apps/extension/dist
+/apps/extension/extension.zip
 .devcontainer
 **/.git
 **/*.md
@@ -21,3 +24,16 @@ dist
 .git
 .github
 reports
+
+# Local secrets must never end up in an image layer (COPY . copies everything
+# that is not ignored here). The example file is harmless and kept.
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+
+# Local build leftovers that would otherwise bust the layer cache
+coverage
+**/*.tsbuildinfo
+**/*.log
