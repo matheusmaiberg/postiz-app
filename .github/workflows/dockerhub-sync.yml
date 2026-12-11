@@ -7,8 +7,8 @@
 name: dockerhub-sync
 
 on:
-  push:
-    branches: [ci/docker-build-test]
+  schedule:
+    - cron: '17 6 * * *'   # daily; the detect job skips when the tag is already on Docker Hub
   workflow_dispatch:
     inputs:
       tag:
@@ -88,6 +88,7 @@ jobs:
       - name: Checkout this branch (optimized Dockerfile)
         uses: actions/checkout@v4
         with:
+          ref: ci/docker-build-test
           path: self
           persist-credentials: false
 
@@ -164,6 +165,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ci/docker-build-test
       - uses: actions/download-artifact@v4
         with:
           pattern: digest-*
